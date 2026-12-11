@@ -258,6 +258,9 @@ webrtc = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e
 webrtc-util = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
 webrtc-sctp = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
 
+[patch."https://github.com/rustdesk-org/arboard"]
+arboard = { git = "https://github.com/yeshuijie/arboard", rev = "e13521d918870d19a755018ab589d228a6b3336b" }
+
 [package.metadata.winres]
 LegalCopyright = "Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved."
 ProductName = "RustDesk"
