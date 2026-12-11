@@ -25,6 +25,77 @@ const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
 // KCP gets no such hint, only how long since a packet arrived; its endpoint pings an idle peer
 // about every 2s, so this is several missed pings, and matches the 8s WebRTC arrives at.
 const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
+// Cap outgoing absolute mouse-move rate to ~100 Hz while keeping the first move after idle
+// immediate and flushing any pending coordinate before clicks, scrolls, keys, or relative moves.
+const MOUSE_MOVE_THROTTLE_INTERVAL: Duration = Duration::from_millis(10);
+
+#[inline]
+fn is_pure_absolute_mouse_move(msg: &Message) -> bool {
+    match &msg.union {
+        Some(message::Union::MouseEvent(me)) => {
+            (me.mask & crate::input::MOUSE_TYPE_MASK) == crate::input::MOUSE_TYPE_MOVE
+        }
+        _ => false,
+    }
+}
+
+struct MouseMoveCoalescer {
+    interval: Duration,
+    last_sent: Option<Instant>,
+    pending: Option<Message>,
+}
+
+impl Default for MouseMoveCoalescer {
+    fn default() -> Self {
+        Self::new(MOUSE_MOVE_THROTTLE_INTERVAL)
+    }
+}
+
+impl MouseMoveCoalescer {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_sent: None,
+            pending: None,
+        }
+    }
+
+    fn on_move(&mut self, msg: Message, now: Instant) -> Option<Message> {
+        if let Some(last) = self.last_sent {
+            if now.saturating_duration_since(last) < self.interval {
+                self.pending = Some(msg);
+                return None;
+            }
+        }
+        self.pending = None;
+        self.last_sent = Some(now);
+        Some(msg)
+    }
+
+    fn take_pending(&mut self, now: Instant) -> Option<Message> {
+        let msg = self.pending.take()?;
+        self.last_sent = Some(now);
+        Some(msg)
+    }
+
+    fn flush_deadline(&self) -> Option<Instant> {
+        if self.pending.is_some() {
+            Some(
+                self.last_sent
+                    .map_or_else(Instant::now, |last| last + self.interval),
+            )
+        } else {
+            None
+        }
+    }
+}
+
+async fn wait_mouse_move_flush(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -104,6 +175,7 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    mouse_move_coalescer: MouseMoveCoalescer,
 }
 
 #[derive(Default)]
@@ -158,6 +230,7 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            mouse_move_coalescer: Default::default(),
         }
     }
 
@@ -327,6 +400,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
                                     break;
                                 }
+                            }
+                        }
+                        _ = wait_mouse_move_flush(self.mouse_move_coalescer.flush_deadline()) => {
+                            if let Some(msg) = self.mouse_move_coalescer.take_pending(Instant::now()) {
+                                allow_err!(peer.send(&msg).await);
                             }
                         }
                         _msg = rx_clip_client.recv() => {
@@ -866,6 +944,15 @@ impl<T: InvokeUiSession> Remote<T> {
                         _ => {}
                     },
                     _ => {}
+                }
+                if is_pure_absolute_mouse_move(&msg) {
+                    if let Some(msg) = self.mouse_move_coalescer.on_move(msg, Instant::now()) {
+                        allow_err!(peer.send(&msg).await);
+                    }
+                    return true;
+                }
+                if let Some(pending_move) = self.mouse_move_coalescer.take_pending(Instant::now()) {
+                    allow_err!(peer.send(&pending_move).await);
                 }
                 allow_err!(peer.send(&msg).await);
             }
@@ -3343,5 +3430,91 @@ mod kept_cursor_tests {
         let mut bomb = compressed(4, 4);
         bomb.colors = hbb_common::compress::compress(&vec![0u8; 1 << 20]).into();
         assert!(kept_cursor_rgba(bomb).is_err(), "more pixels than its size");
+    }
+}
+
+#[cfg(test)]
+mod mouse_move_coalescer_tests {
+    use super::*;
+
+    fn mouse_msg(mask: i32, x: i32, y: i32) -> Message {
+        let mut msg = Message::new();
+        msg.set_mouse_event(MouseEvent {
+            mask,
+            x,
+            y,
+            ..Default::default()
+        });
+        msg
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn throttles_burst_moves_and_flushes_latest_coordinate_before_click() {
+        let mut coalescer = MouseMoveCoalescer::new(Duration::from_millis(10));
+        let t0 = Instant::now();
+
+        // First move after idle goes out immediately with zero added latency.
+        let sent = coalescer.on_move(mouse_msg(crate::input::MOUSE_TYPE_MOVE, 1, 2), t0);
+        assert_eq!(
+            sent.as_ref()
+                .map(|m| (m.mouse_event().x, m.mouse_event().y)),
+            Some((1, 2))
+        );
+        assert!(coalescer.flush_deadline().is_none());
+
+        // Subsequent moves within the 10ms window collapse into the newest pending move.
+        for i in 1..=50 {
+            let now = t0 + Duration::from_millis(1 + (i % 8));
+            assert!(coalescer
+                .on_move(
+                    mouse_msg(crate::input::MOUSE_TYPE_MOVE, i as i32, i as i32 * 3),
+                    now
+                )
+                .is_none());
+        }
+        assert_eq!(
+            coalescer.flush_deadline(),
+            Some(t0 + Duration::from_millis(10))
+        );
+
+        // A click/key/scroll/relative event immediately flushes the latest pending coordinate first.
+        let flushed = coalescer
+            .take_pending(t0 + Duration::from_millis(6))
+            .unwrap();
+        assert_eq!((flushed.mouse_event().x, flushed.mouse_event().y), (50, 150));
+        assert!(coalescer.flush_deadline().is_none());
+
+        // Pending resting coordinate flushes once the throttle window expires.
+        let t1 = t0 + Duration::from_millis(8);
+        assert!(coalescer
+            .on_move(mouse_msg(crate::input::MOUSE_TYPE_MOVE, 77, 88), t1)
+            .is_none());
+        let deadline = coalescer.flush_deadline().unwrap();
+        assert_eq!(deadline, t0 + Duration::from_millis(16));
+        wait_mouse_move_flush(Some(deadline)).await;
+        let rested = coalescer.take_pending(Instant::now()).unwrap();
+        assert_eq!((rested.mouse_event().x, rested.mouse_event().y), (77, 88));
+
+        // Relative mouse moves and button events are never treated as pure absolute moves.
+        assert!(!is_pure_absolute_mouse_move(&mouse_msg(
+            crate::input::MOUSE_TYPE_MOVE_RELATIVE,
+            5,
+            -5
+        )));
+        assert!(!is_pure_absolute_mouse_move(&mouse_msg(
+            (crate::input::MOUSE_BUTTON_LEFT << 3) | crate::input::MOUSE_TYPE_DOWN,
+            0,
+            0
+        )));
+        assert!(!is_pure_absolute_mouse_move(&mouse_msg(
+            crate::input::MOUSE_TYPE_WHEEL,
+            0,
+            1
+        )));
+        assert!(is_pure_absolute_mouse_move(&mouse_msg(
+            (crate::input::MOUSE_BUTTON_LEFT << 3) | crate::input::MOUSE_TYPE_MOVE,
+            10,
+            20
+        )));
     }
 }

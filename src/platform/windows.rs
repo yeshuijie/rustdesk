@@ -1036,6 +1036,10 @@ pub fn desktop_changed() -> bool {
 }
 
 pub fn try_change_desktop() -> bool {
+    try_change_desktop_with_status().1
+}
+
+fn try_change_desktop_with_status() -> (bool, bool) {
     unsafe {
         if inputDesktopSelected() == FALSE {
             let res = selectInputDesktop() == TRUE;
@@ -1048,10 +1052,30 @@ pub fn try_change_desktop() -> bool {
             } else {
                 log::info!("Desktop switched");
             }
-            return res;
+            return (false, res);
         }
     }
-    return false;
+    (true, false)
+}
+
+/// Skip repeated kernel desktop queries during high-frequency pure mouse moves on the same thread.
+/// Clicks, scrolls, and key events still call `try_change_desktop()` unconditionally.
+pub fn try_change_desktop_for_move() -> bool {
+    use std::cell::Cell;
+    const COOLDOWN: Duration = Duration::from_millis(200);
+    thread_local! {
+        static LAST_VERIFIED: Cell<Option<Instant>> = Cell::new(None);
+    }
+    let now = Instant::now();
+    if LAST_VERIFIED.with(|last| {
+        last.get()
+            .map_or(false, |t| now.saturating_duration_since(t) < COOLDOWN)
+    }) {
+        return false;
+    }
+    let (already_selected, switched) = try_change_desktop_with_status();
+    LAST_VERIFIED.with(|last| last.set(if already_selected { Some(now) } else { None }));
+    switched
 }
 
 fn share_rdp() -> BOOL {
