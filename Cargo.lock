@@ -292,7 +292,7 @@ checksum = "e16d2d3311acee920a9eb8d33b8cbc1787ce4a264e85f964c2404b969bdcd487"
 [[package]]
 name = "arboard"
 version = "3.4.0"
-source = "git+https://github.com/yeshuijie/arboard?rev=e13521d918870d19a755018ab589d228a6b3336b#e13521d918870d19a755018ab589d228a6b3336b"
+source = "git+https://github.com/yeshuijie/arboard?rev=3f2313da91def48ab4dcfced75453120b149a5df#3f2313da91def48ab4dcfced75453120b149a5df"
 dependencies = [
  "clipboard-win",
  "core-graphics 0.23.2",
